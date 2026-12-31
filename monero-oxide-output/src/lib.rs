@@ -2385,6 +2385,15 @@ impl DaemonStatus {
 
 #[cfg(test)]
 mod daemon_status_tests {
+    #[test]
+    fn confirmations_use_next_block_height() {
+        assert_eq!(super::confirmations_for_height(101, 100), 1);
+        assert_eq!(super::confirmations_for_height(110, 100), 10);
+        assert_eq!(super::confirmations_for_height(100, 100), 0);
+        assert_eq!(super::confirmations_for_height(99, 100), 0);
+        assert_eq!(super::confirmations_for_height(101, 0), 0);
+    }
+
     use super::DaemonStatus;
 
     #[test]
@@ -3199,7 +3208,8 @@ pub(crate) fn confirmations_for_height(chain_height: u64, tx_height: u64) -> u64
     if tx_height == 0 {
         0
     } else {
-        chain_height.saturating_sub(tx_height).saturating_add(1)
+        // Daemon height counts blocks. The newest block is height - 1.
+        chain_height.saturating_sub(tx_height)
     }
 }
 
@@ -3228,13 +3238,7 @@ impl ObservedTimelock {
 
 impl ObservedOutput {
     pub(crate) fn from_tracked(output: &TrackedOutput, chain_height: u64, chain_time: u64) -> Self {
-        let confirmations = if output.block_height == 0 {
-            0
-        } else {
-            chain_height
-                .saturating_sub(output.block_height)
-                .saturating_add(1)
-        };
+        let confirmations = confirmations_for_height(chain_height, output.block_height);
         let base_lock = if output.is_coinbase {
             COINBASE_LOCK_WINDOW
         } else {

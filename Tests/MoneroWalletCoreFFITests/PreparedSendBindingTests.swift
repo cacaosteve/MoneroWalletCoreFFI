@@ -11,6 +11,12 @@ final class PreparedSendBindingTests: XCTestCase {
         XCTAssertEqual(decoded, prepared)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
         XCTAssertEqual(object["wallet_binding"] as? String, prepared.walletBinding)
+        XCTAssertNil(object["report_rejection"])
+        var request = prepared
+        request.reportRejection = true
+        let flagged = try JSONEncoder().encode(request)
+        let flags = try XCTUnwrap(JSONSerialization.jsonObject(with: flagged) as? [String: Any])
+        XCTAssertEqual(flags["report_rejection"] as? Bool, true)
     }
 
     func testLegacyJournalRemainsReadableForExplicitRecovery() throws {

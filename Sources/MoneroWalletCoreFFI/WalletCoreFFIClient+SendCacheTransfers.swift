@@ -169,9 +169,12 @@ public extension WalletCoreFFIClient {
     static func relayPrepared(
         walletId: String,
         prepared: PreparedSend,
-        nodeURL: String? = nil
+        nodeURL: String? = nil,
+        reportRejection: Bool = false
     ) throws -> RelayResult {
-        let payloadData = try WalletCoreFFISupport.jsonEncoder.encode(prepared)
+        var request = prepared
+        request.reportRejection = reportRejection ? true : nil
+        let payloadData = try WalletCoreFFISupport.jsonEncoder.encode(request)
         guard let payload = String(data: payloadData, encoding: .utf8) else {
             throw WalletCoreFFIError.invalidArgument("Failed to encode prepared transaction")
         }

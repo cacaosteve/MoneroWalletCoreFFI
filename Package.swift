@@ -28,12 +28,10 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "MoneroWalletCore",
-            // The XCFramework is generated from source by CI and published as a
-            // versioned release asset. Keeping it out of Git makes clones and
-            // SwiftPM dependency resolution much smaller while preserving the
-            // no-Rust-required Apple consumer experience.
-            url: "https://github.com/cacaosteve/MoneroWalletCoreFFI/releases/download/walletcore-v0.1.20/MoneroWalletCore.xcframework.zip",
-            checksum: "8c1099afa5828ce22359b8fc55ab08332fbc8058315c11c7e94a02e09a5a3032"
+            // The iOS slices are built from this revision. Desktop slices are
+            // carried forward byte-for-byte from walletcore-v0.1.20.
+            url: "https://github.com/cacaosteve/MoneroWalletCoreFFI/releases/download/ios-walletcore-0.1.21/MoneroWalletCore.xcframework.zip",
+            checksum: "6cabcc018a263f09449b530a7ac534cf3fc23d93759f10c42dacb582e6520009"
         ),
         clibTarget,
         .target(

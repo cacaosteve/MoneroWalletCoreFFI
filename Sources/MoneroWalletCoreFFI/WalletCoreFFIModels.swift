@@ -23,6 +23,9 @@ public extension WalletCoreFFIClient {
         public let signedTxHex: String
         /// Primary address, including network. Nil legacy journals are never auto-relayed.
         public let walletBinding: String?
+        // Set only for a relay request. A persisted payload must remain compatible
+        // with clients that treat all non-null responses as successful.
+        var reportRejection: Bool?
 
         private enum CodingKeys: String, CodingKey {
             case txid
@@ -30,6 +33,7 @@ public extension WalletCoreFFIClient {
             case fee
             case signedTxHex = "signed_tx_hex"
             case walletBinding = "wallet_binding"
+            case reportRejection = "report_rejection"
         }
     }
 
