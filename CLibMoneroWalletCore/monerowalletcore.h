@@ -451,6 +451,9 @@ char* wallet_prepare_send_with_filter(
  * wallet_prepare_sweep / wallet_prepare_sweep_with_filter.
  * Repeating this call relays the same immutable transaction and returns JSON
  * { "txid": "<hex>", "status": "accepted" | "already_known" }.
+ * Passing "report_rejection": true in the payload also permits status "rejected"
+ * for a daemon refusal followed by an explicit negative lookup. This is NOT a
+ * successful payment. On an ambiguous error keep the original payload for recovery.
  * Caller must free the returned string with walletcore_free_cstr.
  */
 char* wallet_relay_prepared(

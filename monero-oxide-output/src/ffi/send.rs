@@ -182,6 +182,9 @@ struct PreparedSendPayload {
     signed_tx_hex: String,
     #[serde(default)]
     wallet_binding: Option<String>,
+    // Older callers treat every non-null result as success.
+    #[serde(default)]
+    report_rejection: bool,
 }
 
 fn validate_prepared_binding(
@@ -235,6 +238,9 @@ fn daemon_knows_tx(base_url: &str, txid: &str) -> Result<bool, String> {
     struct GetTransactionsResponse {
         #[serde(default)]
         txs: Vec<TxInfo>,
+        status: Option<String>,
+        #[serde(default)]
+        missed_tx: Vec<String>,
     }
 
     let rpc_client: RpcClient = TOKIO_RUNTIME
@@ -253,10 +259,16 @@ fn daemon_knows_tx(base_url: &str, txid: &str) -> Result<bool, String> {
         .map_err(|error| format!("get_transactions failed: {error}"))?;
     let response: GetTransactionsResponse = serde_json::from_str(&raw)
         .map_err(|error| format!("get_transactions response was invalid: {error}"))?;
-    Ok(response
-        .txs
-        .iter()
-        .any(|transaction| transaction.tx_hash.eq_ignore_ascii_case(txid)))
+    if response.status.as_deref() != Some("OK") {
+        return Err("transaction lookup failed".to_string());
+    }
+    if response.txs.iter().any(|tx| tx.tx_hash.eq_ignore_ascii_case(txid)) {
+        return Ok(true);
+    }
+    if response.missed_tx.iter().any(|hash| hash.eq_ignore_ascii_case(txid)) {
+        return Ok(false);
+    }
+    Err("transaction lookup was inconclusive".to_string())
 }
 
 fn relay_result_json(txid: &str, status: &str) -> *mut c_char {
@@ -402,11 +414,20 @@ fn wallet_relay_prepared_impl(
         return relay_result_json(&actual_txid, "already_known");
     }
 
-    if let Err(error) = TOKIO_RUNTIME.block_on(broadcast_send_raw_transaction(&base_url, &tx_bytes))
-    {
-        if daemon_knows_tx(&base_url, &actual_txid).unwrap_or(false) {
-            apply_relayed_tx_local_state(id, &transaction, &prepared, &actual_txid);
-            return relay_result_json(&actual_txid, "already_known");
+    let response = TOKIO_RUNTIME.block_on(crate::submit_raw_transaction(&base_url, &tx_bytes));
+    let rejected = response.as_ref().is_ok_and(|(reply, _)| reply.rejected());
+    if let Err(error) = response.and_then(crate::check_broadcast_response) {
+        // A failure can race a successful earlier relay. Require an explicit
+        // negative lookup for this very hash before reporting a rejection.
+        match daemon_knows_tx(&base_url, &actual_txid) {
+            Ok(true) => {
+                apply_relayed_tx_local_state(id, &transaction, &prepared, &actual_txid);
+                return relay_result_json(&actual_txid, "already_known");
+            }
+            Ok(false) if rejected && prepared.report_rejection => {
+                return relay_result_json(&actual_txid, "rejected");
+            }
+            _ => {}
         }
         record_error(
             map_rpc_error(error.clone()),
@@ -3119,6 +3140,24 @@ mod tests {
     use super::decode_hex;
 
     #[test]
+    fn rejection_reporting_is_opt_in_and_requires_a_daemon_refusal() {
+        let prepared: super::PreparedSendPayload = serde_json::from_str(
+            r#"{"txid":"a","amount":1,"fee":1,"signed_tx_hex":"00"}"#,
+        ).unwrap();
+        assert!(!prepared.report_rejection);
+        for (body, expected) in [
+            (r#"{"status":"Failed","fee_too_low":true}"#, true),
+            (r#"{"status":"Failed","double_spend":true}"#, false),
+            (r#"{"status":"BUSY","reason":"status=Failed"}"#, false),
+            (r#"{"status":"OK"}"#, false),
+            (r#"{"reason":"status=Failed"}"#, false),
+        ] {
+            let reply: crate::SendRawTxResponse = serde_json::from_str(body).unwrap();
+            assert_eq!(reply.rejected(), expected);
+        }
+    }
+
+    #[test]
     fn pending_send_binding_rejects_legacy_foreign_and_network_replacement() {
         use super::*;
         let id = CString::new("prepared-binding-fixture").unwrap();
@@ -3135,6 +3174,7 @@ mod tests {
             fee: 1,
             signed_tx_hex: "00".into(),
             wallet_binding: Some(wallet_cache_binding(wallet)),
+            report_rejection: false,
         };
         assert!(validate_prepared_binding(&prepared, wallet).is_ok());
         let binding = prepared.wallet_binding.clone();

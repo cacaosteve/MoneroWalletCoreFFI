@@ -252,6 +252,29 @@ async fn ringct_total_instances_via_histogram(
     Ok(entry.total_instances)
 }
 
+#[derive(serde::Deserialize)]
+struct SendRawTxResponse {
+    status: Option<String>,
+    reason: Option<String>,
+    fee_too_low: Option<bool>,
+    too_big: Option<bool>,
+    invalid_input: Option<bool>,
+    invalid_output: Option<bool>,
+    overspend: Option<bool>,
+    not_relayed: Option<bool>,
+    sanity_check_failed: Option<bool>,
+    double_spend: Option<bool>,
+}
+
+impl SendRawTxResponse {
+    fn rejected(&self) -> bool {
+        // A double spend may mean a previous relay succeeded elsewhere.
+        // Transport failures, malformed replies and BUSY never reach this case.
+        self.status.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("Failed"))
+            && self.double_spend != Some(true)
+    }
+}
+
 /// Broadcast a signed transaction using monerod's non-JSON-RPC endpoint:
 /// `POST /send_raw_transaction` with body `{ "tx_as_hex": "...", "do_not_relay": false }`.
 ///
@@ -262,20 +285,13 @@ async fn broadcast_send_raw_transaction(
     base_url: &str,
     tx_bytes: &[u8],
 ) -> Result<(), monero_interface::InterfaceError> {
-    #[derive(serde::Deserialize)]
-    struct SendRawTxResponse {
-        status: Option<String>,
-        reason: Option<String>,
-        fee_too_low: Option<bool>,
-        too_big: Option<bool>,
-        invalid_input: Option<bool>,
-        invalid_output: Option<bool>,
-        overspend: Option<bool>,
-        not_relayed: Option<bool>,
-        sanity_check_failed: Option<bool>,
-        double_spend: Option<bool>,
-    }
+    check_broadcast_response(submit_raw_transaction(base_url, tx_bytes).await?)
+}
 
+async fn submit_raw_transaction(
+    base_url: &str,
+    tx_bytes: &[u8],
+) -> Result<(SendRawTxResponse, String), monero_interface::InterfaceError> {
     let tx_as_hex = hex_lowercase(tx_bytes);
     let body = serde_json::json!({
         "tx_as_hex": tx_as_hex,
@@ -311,6 +327,12 @@ async fn broadcast_send_raw_transaction(
         )
     })?;
 
+    Ok((res, raw))
+}
+
+fn check_broadcast_response(
+    (res, raw): (SendRawTxResponse, String),
+) -> Result<(), monero_interface::InterfaceError> {
     let status = res.status.clone().unwrap_or_else(|| "UNKNOWN".to_string());
     walletcore_diagnostic!(
         "🧭 send_raw_transaction daemon status={} reason={}",
@@ -2099,6 +2121,17 @@ impl BlockingRpcTransport {
         count: u64,
         prune: bool,
     ) -> Result<GetBlocksBinResponse, RpcError> {
+        // Zero selects chain-locator mode on /get_blocks.bin. Fetch the actual
+        // genesis block by height, then resume ordinary range requests at one.
+        if start_height == 0 && count > 0 {
+            let genesis = self.get_blocks_by_height_bin(vec![0], prune)?;
+            return Ok(GetBlocksBinResponse {
+                blocks: genesis.blocks,
+                output_indices: None,
+                status: genesis.status,
+                untrusted: genesis.untrusted,
+            });
+        }
         // Monero's `/get_blocks.bin` does not accept the generic portable-storage framing emitted
         // by `cuprate_epee_encoding::to_bytes`. Walletcore's earlier telemetry and a standalone
         // local probe both confirm the daemon expects this exact field layout:

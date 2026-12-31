@@ -4580,6 +4580,18 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires WALLETCORE_TEST_NODE pointing at a running Monero node"]
+    fn range_sync_can_start_at_genesis() {
+        let url = std::env::var("WALLETCORE_TEST_NODE").unwrap();
+        let client = crate::TOKIO_RUNTIME
+            .block_on(crate::support::rpc::RpcTransport::new(url.clone()))
+            .unwrap();
+        let blocks = fetch_scannable_blocks_range_bin(&client, &url, 0, 1, None).unwrap();
+        assert_eq!(blocks[0].block.number(), 0);
+        assert_eq!(blocks[0].block.header.previous, [0; 32]);
+    }
+
+    #[test]
     #[ignore = "requires a live wallet RPC node"]
     fn live_parallel_scan_matches_serial_and_reports_speedup() {
         let base_url = std::env::var("WALLETCORE_TEST_NODE")

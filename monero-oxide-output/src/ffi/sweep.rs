@@ -31,6 +31,50 @@ use monero_address::MoneroAddress;
 use monero_interface::{FeeError, FeeRate};
 use monero_wallet::Scanner;
 
+/// Return only a transaction whose payment and required fee exactly exhaust
+/// the selected inputs. Preview and preparation must use the same calculation.
+fn build_sweep_intent(
+    inputs: &[monero_wallet::OutputWithDecoys],
+    total: u64,
+    recipient: MoneroAddress,
+    change: &monero_wallet::send::Change,
+    fee_rate: FeeRate,
+) -> Result<(monero_wallet::send::SignableTransaction, u64, u64), (i32, String)> {
+    use monero_wallet::send::{SendError, SignableTransaction};
+
+    let mut ovk = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *ovk);
+    let mut fee = 0;
+    for _ in 0..8 {
+        if fee >= total {
+            return Err((-18, format!(
+                "insufficient unlocked funds to pay fee (inputs {total}, necessary_fee {fee})"
+            )));
+        }
+        let amount = total - fee;
+        match SignableTransaction::new(
+            monero_wallet::ringct::RctType::ClsagBulletproofPlus,
+            ovk.clone(),
+            inputs.to_vec(),
+            vec![(recipient, amount)],
+            change.clone(),
+            Vec::new(),
+            fee_rate,
+        ) {
+            Ok(tx) if tx.necessary_fee() == fee => return Ok((tx, amount, fee)),
+            Ok(tx) => fee = tx.necessary_fee(),
+            // Asking for the entire balance gives the required fee directly,
+            // including when many inputs make the transaction expensive.
+            Err(SendError::NotEnoughFunds { necessary_fee: Some(required), .. }) => {
+                fee = required;
+            }
+            Err(error) => return Err((-16, format!("transaction construction failed ({error})"))),
+        }
+    }
+    Err((-16, "fee estimation did not converge".to_string()))
+}
+
+
 fn run_while_refresh_stopped(
     wallet_id: *const c_char,
     context: &str,
@@ -781,63 +825,15 @@ fn wallet_preview_sweep_with_filter_impl(
         inputs.push(with_decoys);
     }
 
-    // Fixed-point iteration for sweep amount:
-    // amount = selected_sum - fee(amount)
-    let mut fee_guess: u64 = 0;
-    let max_amount_iters: usize = 8;
-
-    for _ in 0..max_amount_iters {
-        let mut ovk = [0u8; 32];
-        rng.fill_bytes(&mut ovk);
-
-        let candidate_amount = selected_sum.saturating_sub(fee_guess);
-
-        let intent = match monero_wallet::send::SignableTransaction::new(
-            monero_wallet::ringct::RctType::ClsagBulletproofPlus,
-            Zeroizing::new(ovk),
-            inputs.clone(),
-            vec![(recipient_address, candidate_amount)],
-            change.clone(),
-            Vec::new(),
-            fee_rate,
-        ) {
-            Ok(tx) => tx,
-            Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("not enough funds") {
-                    fee_guess = fee_guess.saturating_add(50_000_000);
-                    continue;
-                }
-                record_error(
-                    -16,
-                    format!(
-                        "wallet_preview_sweep_with_filter: transaction construction failed ({e})"
-                    ),
-                );
-                return ptr::null_mut();
-            }
-        };
-
-        let new_fee = intent.necessary_fee();
-        if new_fee == fee_guess {
-            break;
+    let (_, amount, fee) = match build_sweep_intent(
+        &inputs, selected_sum, recipient_address, &change, fee_rate,
+    ) {
+        Ok(result) => result,
+        Err((code, message)) => {
+            record_error(code, format!("wallet_preview_sweep_with_filter: {message}"));
+            return ptr::null_mut();
         }
-        fee_guess = new_fee;
-    }
-
-    let fee = fee_guess;
-    let amount = selected_sum.saturating_sub(fee);
-
-    if fee >= selected_sum || amount == 0 {
-        record_error(
-            -18,
-            format!(
-                "wallet_preview_sweep_with_filter: insufficient unlocked funds to pay fee (inputs {}, necessary_fee {})",
-                selected_sum, fee
-            ),
-        );
-        return ptr::null_mut();
-    }
+    };
 
     let json = match serde_json::to_string(&serde_json::json!({ "amount": amount, "fee": fee })) {
         Ok(s) => s,
@@ -1323,73 +1319,12 @@ fn wallet_sweep_with_filter_impl(
 
     let inputs_sum: u64 = spendable.iter().map(|t| t.amount).sum();
 
-    // Fixed-point fee convergence at send time.
-    let mut fee_guess: u64 = 0;
-    let max_iters: usize = 8;
-
-    let mut final_amount: u64 = 0;
-    let mut final_fee: u64 = 0;
-    let mut final_intent: Option<monero_wallet::send::SignableTransaction> = None;
-
-    for _ in 0..max_iters {
-        let mut ovk = [0u8; 32];
-        rng.fill_bytes(&mut ovk);
-
-        let candidate_amount = inputs_sum.saturating_sub(fee_guess);
-
-        let intent = match monero_wallet::send::SignableTransaction::new(
-            monero_wallet::ringct::RctType::ClsagBulletproofPlus,
-            Zeroizing::new(ovk),
-            inputs.clone(),
-            vec![(recipient_address, candidate_amount)],
-            change.clone(),
-            Vec::new(),
-            fee_rate,
-        ) {
-            Ok(tx) => tx,
-            Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("not enough funds") {
-                    fee_guess = fee_guess.saturating_add(50_000_000);
-                    continue;
-                }
-                record_error(
-                    -16,
-                    format!("wallet_sweep_with_filter: transaction construction failed ({e})"),
-                );
-                return ptr::null_mut();
-            }
-        };
-
-        let fee = intent.necessary_fee();
-        final_fee = fee;
-        final_amount = inputs_sum.saturating_sub(fee);
-        final_intent = Some(intent);
-
-        if fee == fee_guess {
-            break;
-        }
-        fee_guess = fee;
-    }
-
-    if final_amount == 0 || final_fee >= inputs_sum {
-        record_error(
-            -18,
-            format!(
-                "wallet_sweep_with_filter: insufficient unlocked funds to pay fee (inputs {}, necessary_fee {})",
-                inputs_sum, final_fee
-            ),
-        );
-        return ptr::null_mut();
-    }
-
-    let intent = match final_intent {
-        Some(i) => i,
-        None => {
-            record_error(
-                -16,
-                "wallet_sweep_with_filter: fee estimation did not converge",
-            );
+    let (intent, final_amount, final_fee) = match build_sweep_intent(
+        &inputs, inputs_sum, recipient_address, &change, fee_rate,
+    ) {
+        Ok(result) => result,
+        Err((code, message)) => {
+            record_error(code, format!("wallet_sweep_with_filter: {message}"));
             return ptr::null_mut();
         }
     };
@@ -1516,46 +1451,12 @@ fn wallet_sweep_with_filter_impl(
                     local_inputs.push(with_decoys);
                 }
 
-                // Fee convergence (bounded). If subset can't pay fee, treat as non-signal.
-                let mut fee_guess: u64 = 0;
-                let mut final_intent: Option<monero_wallet::send::SignableTransaction> = None;
-                for _ in 0..8 {
-                    if start.elapsed() > budget {
-                        return Err("bisect budget exceeded".to_string());
-                    }
-
-                    let mut ovk = [0u8; 32];
-                    local_rng.fill_bytes(&mut ovk);
-                    let candidate_amount = inputs_sum.saturating_sub(fee_guess);
-
-                    let intent = match monero_wallet::send::SignableTransaction::new(
-                        monero_wallet::ringct::RctType::ClsagBulletproofPlus,
-                        Zeroizing::new(ovk),
-                        local_inputs.clone(),
-                        vec![(recipient_address, candidate_amount)],
-                        change.clone(),
-                        Vec::new(),
-                        fee_rate,
-                    ) {
-                        Ok(tx) => tx,
-                        Err(e) => {
-                            let msg = e.to_string();
-                            if msg.contains("not enough funds") {
-                                return Err(format!("subset cannot pay fee: {msg}"));
-                            }
-                            return Err(format!("tx construction failed: {msg}"));
-                        }
-                    };
-
-                    let fee = intent.necessary_fee();
-                    final_intent = Some(intent);
-                    if fee == fee_guess {
-                        break;
-                    }
-                    fee_guess = fee;
+                let (intent, _, _) = build_sweep_intent(
+                    &local_inputs, inputs_sum, recipient_address, &change, fee_rate,
+                ).map_err(|(_, message)| message)?;
+                if start.elapsed() > budget {
+                    return Err("bisect budget exceeded".to_string());
                 }
-
-                let intent = final_intent.ok_or_else(|| "fee convergence failed".to_string())?;
                 let spend_key =
                     Zeroizing::new(monero_wallet::ed25519::Scalar::from(master.spend_scalar));
                 let tx = sign_transaction_on_large_stack(intent, spend_key)
